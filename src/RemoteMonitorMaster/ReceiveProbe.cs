@@ -368,7 +368,7 @@ namespace RemoteMonitorMaster
         }
 
         private static void RequireHistoryPrefix(HistorySelection previous, HistorySelection current, AuditLog log = null,
-            int? protectedStart = null, int protectedEnd = int.MaxValue)
+            int? protectedStart = null, int protectedEnd = int.MaxValue, bool shifted = false)
         {
             var before = HistoryRows(previous);
             var after = HistoryRows(current);
@@ -416,9 +416,10 @@ namespace RemoteMonitorMaster
                 clockCountsComplete = true;
                 rowIndex = -1; textIndex = -1; comparison = "COUNTS";
                 // Complete covers the exposed tree, not all server history or sender/body authentication.
-                Need(after.Count >= before.Count, "RECEIVE_HISTORY_PRUNED");
+                // After a bounded re-anchor the list may be shorter; Reanchor and the content check below own what may be missing.
+                Need(shifted || after.Count >= before.Count, "RECEIVE_HISTORY_PRUNED");
                 Need(current.Texts.All(n => !string.IsNullOrEmpty(n.Identity.NameHash)), "RECEIVE_NAME_METADATA_UNAVAILABLE");
-                for (rowIndex = 0; rowIndex < before.Count; rowIndex++)
+                for (rowIndex = 0; rowIndex < Math.Min(before.Count, after.Count); rowIndex++)
                 {
                     var oldRoot = RowRoot(previous, before[rowIndex][0]);
                     var newRoot = RowRoot(current, after[rowIndex][0]);
@@ -530,8 +531,9 @@ namespace RemoteMonitorMaster
         // and only by exact content: the bound Ready row's whole body found uniquely above its bound row and at most
         // MaxEvictedRows rows above the previous observation's Ready row; the accepted command's whole body, shape and
         // enabled state at its accepted offset after Ready; and every row after Ready unchanged and in order, with at most
-        // the one part just sent appended. Fresh admission never uses this. Only lengths, SHA-256 name hashes and flags are
-        // kept, and nothing about bodies is logged.
+        // MaxEvictedRows rows appended (the part just sent and messages the user typed meanwhile, which stay ignored).
+        // Fresh admission never uses this. Only lengths, SHA-256 name hashes and flags are kept, and nothing about bodies
+        // is logged.
         internal const int MaxEvictedRows = 8;
 
         private sealed class HistoryTrail
@@ -736,10 +738,10 @@ namespace RemoteMonitorMaster
                 }
                 if (reason == null)
                 {
-                    // Rows after Ready keep order and bodies; only the one part just sent may be appended at the end.
+                    // Rows after Ready keep order and bodies; new rows may only be appended at the end, within the bound.
                     var before = trail.Rows;
                     if (after.Count < before.Count) reason = "ROWS_LOST";
-                    else if (after.Count > before.Count + 1) reason = "ROWS_APPENDED_EXCESS";
+                    else if (after.Count > before.Count + MaxEvictedRows) reason = "ROWS_APPENDED_EXCESS";
                     else if (!before.SequenceEqual(after.Take(before.Count), StringComparer.Ordinal)) reason = "ROWS_CHANGED";
                 }
                 if (reason != null) return null;
@@ -760,7 +762,7 @@ namespace RemoteMonitorMaster
         private static void RequireShiftedPrefix(HistorySelection previous, int previousShift, HistorySelection current,
             int currentShift, int readyRow, AuditLog log)
         {
-            RequireHistoryPrefix(previous, current, log, int.MaxValue);
+            RequireHistoryPrefix(previous, current, log, int.MaxValue, shifted: true);
             var before = HistoryRows(previous);
             var after = HistoryRows(current);
             var oldReady = readyRow - previousShift;
@@ -844,7 +846,8 @@ namespace RemoteMonitorMaster
         // Text, clock siblings excluded as today) to the older snapshot's rows shifted by that amount, and the slot-by-slot
         // row identity the recycled list keeps. Anything else returns "no shift" and today's checks decide unchanged.
 
-        // E1. Ready newly appended as the LAST row while `shift` top rows left: its index, or -1 (today's rules then apply).
+        // E1. Ready newly appended while `shift` top rows left: its index, or -1 (today's rules then apply). Every pre-Ready
+        // row still shown sits above it, so the one row allowed below it is newer: a command sent right after Ready.
         private static int ShiftedReadyBinding(Baseline before, HistorySelection selected, AuditLog log)
         {
             var preRows = HistoryRows(before.Selection);
@@ -852,7 +855,7 @@ namespace RemoteMonitorMaster
             int ready;
             try { ready = ReadyRow(selected, before.Marker); }
             catch (MonitorException) { return -1; } // An ambiguous Ready keeps today's reason.
-            if (ready < 0 || ready >= preRows.Count || ready != rows.Count - 1) return -1;
+            if (ready < 0 || ready >= preRows.Count || ready < rows.Count - 2) return -1;
             var shift = preRows.Count - ready;
             if (shift > MaxEvictedRows || !SameSlots(before.Selection, selected) || !SameRows(preRows, shift, rows, 0, ready))
                 return -1;
@@ -1048,6 +1051,16 @@ namespace RemoteMonitorMaster
             return waited >= cap ? "PERIODIC" : null;
         }
 
+        // A capture reads the list for several seconds. When a full list drops its top row meanwhile, the rows read before and
+        // after belong to different moments and the capture fails these checks. In the read-only command wait one such capture
+        // in a row is taken again and judged by the same checks against the same binding; the second keeps its reason.
+        internal static bool MayRetake(string reason, bool alreadyRetaken)
+        {
+            return !alreadyRetaken && reason != null && (reason.StartsWith("RECEIVE_HISTORY_", StringComparison.Ordinal) ||
+                reason == "RECEIVE_READY_BOUNDARY_CHANGED" || reason == "RECEIVE_READY_NOT_APPENDED" ||
+                reason == "RECEIVE_READY_BOUNDARY_AMBIGUOUS");
+        }
+
         // Pure rule for the idle command wait; the cheap tail trigger and the yield point share it. Only a background
         // plain-command wait that has completed at least one poll after binding Ready, with no candidate waiting for its
         // repeat observation and no pinned-but-blocked command row, is idle. Everything else keeps today's cadence and
@@ -1097,7 +1110,7 @@ namespace RemoteMonitorMaster
                     else if (phaseClock.Elapsed >= TimeSpan.FromSeconds(15)) guardFailure = "RECEIVE_PHASE_TIME_LIMIT";
                     else if (!continuousWait && receiving != null && receiving.IsRunning && receiving.Elapsed >= TimeSpan.FromSeconds(60))
                         guardFailure = "RECEIVE_WAIT_TIME_LIMIT";
-                    else if (window == IntPtr.Zero || !NativeMethods.IsWindow(window)) guardFailure = "RECEIVE_NO_TARGET";
+                    else if (window == IntPtr.Zero || !NativeMethods.IsWindow(window)) guardFailure = "RECEIVE_TARGET_CLOSED";
                     else if (target == null && NativeMethods.GetForegroundWindow() != window) guardFailure = "RECEIVE_FOREGROUND_CHANGED";
                     else if (process != null)
                     {
@@ -1121,7 +1134,7 @@ namespace RemoteMonitorMaster
                     log.Write("INFO", "RECEIVE_PHASE", AuditLog.Field("phase", value), AuditLog.Field("elapsed_ms", overall.ElapsedMilliseconds));
                     Alive();
                 }
-                ProbeSnapshot Capture()
+                ProbeSnapshot CaptureOnce()
                 {
                     var snapshot = ReadOnlyProbe.CaptureSnapshot(window, log, "SEND_METADATA", null, Stopped,
                         retainSelectedInput: true, automaticSendSelection: true, retainReceiveElements: collectMetadata,
@@ -1129,6 +1142,22 @@ namespace RemoteMonitorMaster
                     Alive();
                     Need(process.Equals(snapshot.Process), "RECEIVE_PROCESS_CHANGED");
                     return snapshot;
+                }
+                var retaken = false; // The preceding command-wait capture was already discarded once.
+                void Retake(string reason, ProbeSnapshot discarded)
+                {
+                    ReleaseLive(discarded);
+                    log.Write("INFO", "RECEIVE_CAPTURE_RETAKEN", AuditLog.Field("reason", reason), AuditLog.Field("poll", polls));
+                }
+                ProbeSnapshot Capture()
+                {
+                    var snapshot = CaptureOnce();
+                    if (!plainCommands || snapshot.Complete || snapshot.LayoutRejection != null) return snapshot;
+                    // One failed property read makes the whole capture unusable as evidence; read the chat once more instead
+                    // of ending the round for it. Nothing from the discarded capture is kept.
+                    Retake("PAIR_SNAPSHOT_INCOMPLETE", snapshot);
+                    phaseClock.Restart();
+                    return CaptureOnce();
                 }
                 void CheckRoot(ProbeSnapshot snapshot)
                 {
@@ -1296,7 +1325,17 @@ namespace RemoteMonitorMaster
                 {
                     Baseline ready;
                     var readyWait = Stopwatch.StartNew();
-                    while ((ready = RebindWait(baseline, firstSnapshot, log)) == null)
+                    Baseline Bind()
+                    {
+                        try { return RebindWait(baseline, firstSnapshot, log); }
+                        catch (MonitorException ex) when (MayRetake(ex.ReasonCode, retaken))
+                        {
+                            Retake(ex.ReasonCode, firstSnapshot);
+                            retaken = true;
+                            return null;
+                        }
+                    }
+                    while ((ready = Bind()) == null)
                     {
                         phaseClock.Restart(); // Each retry capture gets its own snapshot budget; the wait is bounded below.
                         Alive();
@@ -1306,6 +1345,7 @@ namespace RemoteMonitorMaster
                         firstSnapshot = Capture();
                     }
                     baseline = ready;
+                    retaken = false;
                 }
                 var commandBlocked = false;
                 ProbeNode Candidate(ProbeSnapshot snapshot)
@@ -1364,7 +1404,7 @@ namespace RemoteMonitorMaster
                     // the first poll after Ready and every non-background flow keep the unconditional capture cadence.
                     var idleWait = MayYield(continuousWait, plainCommands, acceptedProof != null, collectMetadata, polls,
                         previousCandidate != null, commandBlocked, baseline.ReadyRow);
-                    if (idleWait && YieldNow()) return Yielded();
+                    if (idleWait && !retaken && YieldNow()) return Yielded();
                     var samples = 0;
                     var chainDepth = 0;
                     var trigger = TriggerReason(idleWait, idleWait && OperationalTarget.IsMinimized(window),
@@ -1403,20 +1443,36 @@ namespace RemoteMonitorMaster
                     SetPhase("POLLING");
                     var current = Capture();
                     polls++;
-                    // Fresh admission only: a top eviction that moved the bound Ready row up re-binds it at its new index
-                    // (RebaseReady checks this snapshot against both the bound and the previous one). A candidate pair
-                    // never spans the move, so the command still needs two observations at the new index.
-                    var rebased = plainCommands && acceptedProof == null ? RebaseReady(baseline, previous, current, log) : null;
-                    if (rebased != null)
+                    ProbeNode candidate;
+                    var bound = baseline;
+                    try
                     {
-                        baseline = rebased;
-                        previousCandidate = null;
-                        if (continuousWait) RememberWait(suppliedBaseline, rebased); // A yield re-enters from this row.
+                        // Fresh admission only: a top eviction that moved the bound Ready row up re-binds it at its new index
+                        // (RebaseReady checks this snapshot against both the bound and the previous one). A candidate pair
+                        // never spans the move, so the command still needs two observations at the new index.
+                        var rebased = plainCommands && acceptedProof == null ? RebaseReady(baseline, previous, current, log) : null;
+                        if (rebased != null)
+                        {
+                            baseline = rebased;
+                            previousCandidate = null;
+                            if (continuousWait) RememberWait(suppliedBaseline, rebased); // A yield re-enters from this row.
+                        }
+                        else if (plainCommands && previous != null)
+                            ValidatePlainHistoryPrefix(previous, current, log, baseline, acceptedRequest: acceptedProof != null);
+                        candidate = Candidate(current);
+                        inspectSnapshot?.Invoke("POLL", current);
+                        retaken = false;
                     }
-                    else if (plainCommands && previous != null)
-                        ValidatePlainHistoryPrefix(previous, current, log, baseline, acceptedRequest: acceptedProof != null);
-                    var candidate = Candidate(current);
-                    inspectSnapshot?.Invoke("POLL", current);
+                    catch (MonitorException ex) when (continuousWait && plainCommands && MayRetake(ex.ReasonCode, retaken))
+                    {
+                        // The binding and the previous good snapshot stay; a command still needs two good observations.
+                        Retake(ex.ReasonCode, current);
+                        retaken = true;
+                        baseline = bound;
+                        previousCandidate = null;
+                        tailPath = null;
+                        continue;
+                    }
                     Alive();
                     log.Write("INFO", "RECEIVE_OBSERVATION", AuditLog.Field("poll", polls), AuditLog.Field("nodes", current.Nodes.Count),
                         AuditLog.Field("candidate_node", candidate == null ? 0 : candidate.Node),
@@ -2175,6 +2231,16 @@ namespace RemoteMonitorMaster
                 !SameCandidate(duplicate.Final, duplicate.Candidate, recycled, Slot(recycled, 30)),
                 "RECEIVE_SELF_TEST_SHIFT_RECYCLED_DUPLICATE");
 
+            // Messages typed during the reply are ignored whether the list is full or not: one before the part just sent
+            // and one between the two snapshots are appended rows, and the accepted command stays the only candidate.
+            List<string> Chatty(int notes) { var rows = Rows(12); rows.Insert(rows.Count - 1, "잠시만요"); for (var i = 1; i < notes; i++) rows.Add("help"); return rows; }
+            var chatty = Primed();
+            var chattyFirst = Shifted(Chatty(1), 2);
+            var chattyFresh = Shifted(Chatty(2), 3);
+            Need(Handoff(chatty, chattyFirst, chattyFresh) == Slot(chattyFresh, 27) &&
+                Recorded(chattyFirst).AppendedRows == 2 && Recorded(chattyFresh).AppendedRows == 1,
+                "RECEIVE_SELF_TEST_SHIFT_USER_ROWS");
+
             // Refusals: each stops the send with RECEIVE_ACCEPTED_CANDIDATE_CHANGED and a content-free reason.
             Lost(Primed(), Shifted(Rows(12), 1, s => RemoveRow(s, 29)), "COMMAND_MISSING");
             Lost(Primed(), Shifted(Rows(12), 1, s =>
@@ -2199,7 +2265,7 @@ namespace RemoteMonitorMaster
             Lost(Primed(), Shifted(Swap(Rows(12), 31 + 5, 31 + 6), 1), "ROWS_CHANGED");
             Lost(Primed(), Shifted(Without(Rows(12), 31 + 7), 1), "ROWS_CHANGED");
             Lost(Primed(), Shifted(Rows(12, ready: SupervisedSendTest.ReadyText("D345678")), 1), "IDENTITY_CHANGED");
-            Lost(Primed(), Shifted(Rows(13), 1), "ROWS_APPENDED_EXCESS");
+            Lost(Primed(), Shifted(Rows(11 + MaxEvictedRows + 1), 1), "ROWS_APPENDED_EXCESS");
 
             // ---- Ready binding and fresh admission in a full 43-row window (the next round after a long reply).
             const int slots = 43;
@@ -2228,10 +2294,15 @@ namespace RemoteMonitorMaster
             var bindEight = BindReadyBoundary(pre, Tail(Plus(Previous(), readyText), slots - MaxEvictedRows + 1));
             Need(bindEight != null && bindEight.ReadyRow == slots - MaxEvictedRows, "RECEIVE_SELF_TEST_READY_SHIFT_BIND_BOUND");
             Refused(() => BindReadyBoundary(pre, Tail(Plus(Previous(), readyText), slots - MaxEvictedRows)), "RECEIVE_HISTORY_PRUNED");
-            Refused(() => BindReadyBoundary(pre, Tail(Plus(Previous(), readyText, "later message"))), "RECEIVE_READY_NOT_APPENDED");
+            var fast = Tail(Plus(Previous(), readyText, "pwrsi")); // The phone answered before the first capture after Ready.
+            var bindFast = BindReadyBoundary(pre, fast);
+            Need(bindFast != null && bindFast.ReadyRow == slots - 2 && Evaluate(bindFast, fast) == Slot(fast, slots - 1),
+                "RECEIVE_SELF_TEST_READY_SHIFT_FAST_COMMAND");
+            Refused(() => BindReadyBoundary(pre, Tail(Plus(Previous(), readyText, "later message", "pwrsi"))), "RECEIVE_READY_NOT_APPENDED");
             var changedEarlier = Previous();
             changedEarlier[35] = "changed earlier reply part";
             Refused(() => BindReadyBoundary(pre, Tail(Plus(changedEarlier, readyText))), "RECEIVE_READY_NOT_APPENDED");
+            Refused(() => BindReadyBoundary(pre, Tail(Plus(changedEarlier, readyText, "pwrsi"))), "RECEIVE_READY_NOT_APPENDED");
             var olderReady = Previous();
             olderReady[30] = readyText; // An identical Ready already in the window is never this round's boundary.
             Refused(() => BindReadyBoundary(CreateBaseline(Window(olderReady), marker, true), Tail(Plus(olderReady, readyText))),
@@ -2257,6 +2328,27 @@ namespace RemoteMonitorMaster
             Need(rebasedBound.ReadyRow == slots - 2 && ReferenceEquals(admitting, rebasedBound) &&
                 firstHit == Slot(firstPoll, slots - 1) && secondHit == Slot(secondPoll, slots - 1) &&
                 SameCandidate(firstPoll, firstHit, secondPoll, secondHit), "RECEIVE_SELF_TEST_READY_SHIFT_ADMISSION");
+            // A capture torn by that arrival (rows above the split read before it, rows below after it) is refused with a
+            // reason the wait may take again, at every split; whole captures against the same binding then admit the command.
+            string Reason(Action action)
+            {
+                try { action(); } catch (MonitorException ex) { return ex.ReasonCode; }
+                return null;
+            }
+            var beforeArrival = Plus(Previous(), readyText).Skip(1).ToList();
+            var afterArrival = withCommand.Skip(2).ToList();
+            for (var split = 1; split < slots; split++)
+            {
+                var torn = Window(beforeArrival.Take(split).Concat(afterArrival.Skip(split)).ToList());
+                var waiting = BindReadyBoundary(pre, boundSnapshot);
+                Need(MayRetake(Reason(() => Poll(ref waiting, boundSnapshot, torn)), false) && waiting.ReadyRow == slots - 1,
+                    "RECEIVE_SELF_TEST_TORN_CAPTURE");
+                var tornReady = Window(Previous().Take(split).Concat(beforeArrival.Skip(split)).ToList());
+                Need(MayRetake(Reason(() => BindReadyBoundary(pre, tornReady)), false), "RECEIVE_SELF_TEST_TORN_READY");
+            }
+            Need(!MayRetake("RECEIVE_READY_NOT_APPENDED", true) && !MayRetake("RECEIVE_PROCESS_CHANGED", false) &&
+                !MayRetake("RECEIVE_PHASE_TIME_LIMIT", false) && !MayRetake("RECEIVE_READY_ALREADY_PRESENT", false) &&
+                !MayRetake("RECEIVE_ACCEPTED_CANDIDATE_CHANGED", false) && !MayRetake(null, false), "RECEIVE_SELF_TEST_RETAKE_RULE");
             // Once accepted, the reply's own per-part re-anchor takes over (busy notice, then parts, one eviction each).
             var admitted = new ObservationProof(new object(), new IntPtr(secondPoll.Process.WindowHandle),
                 new NativeMethods.WindowRectangle(), admitting, firstPoll, firstHit, secondPoll, secondHit);
@@ -2269,6 +2361,19 @@ namespace RemoteMonitorMaster
                     "RECEIVE_SELF_TEST_READY_SHIFT_ADMITTED_REPLY");
                 reply.Add(parts[part]);
             }
+            // Accepted in a full window, the list may also get shorter: eight top rows leave while one row is appended.
+            var shrinking = BindReadyBoundary(pre, boundSnapshot);
+            var whole1 = Tail(withCommand);
+            var whole2 = Tail(withCommand);
+            var hit1 = Poll(ref shrinking, boundSnapshot, whole1);
+            var hit2 = Poll(ref shrinking, whole1, whole2);
+            var shrunk = new ObservationProof(new object(), new IntPtr(whole2.Process.WindowHandle),
+                new NativeMethods.WindowRectangle(), shrinking, whole1, hit1, whole2, hit2);
+            var busyRows = Plus(withCommand, SupervisedSendTest.PowerSiBusyNotice);
+            var shortFirst = Tail(busyRows, slots - MaxEvictedRows + 1, null, false);
+            var shortFresh = Tail(busyRows, slots - MaxEvictedRows + 1, null, false);
+            Need(Handoff(shrunk, shortFirst, shortFresh) == Slot(shortFresh, slots - MaxEvictedRows - 1) &&
+                Recorded(shortFirst).Shift == MaxEvictedRows, "RECEIVE_SELF_TEST_SHIFT_SHORTER_LIST");
             // Why a candidate pair never spans the move: the window grew to 44 rows with the command in slot 43, then a
             // second "pwrsi" arrived and evicted a row, so slot 43 now shows the second message under the same recycled id.
             var grown = BindReadyBoundary(pre, boundSnapshot);
@@ -2332,7 +2437,7 @@ namespace RemoteMonitorMaster
             }
             // Re-entry with rows after Ready and no further eviction keeps the carried row (today's re-binding alone fails).
             var grownWait = FreshWait();
-            var grownWindow = Tail(Chat(Plus(Previous(), readyText), 1), slots + 1);
+            var grownWindow = Tail(Chat(Plus(Previous(), readyText), 2), slots + 2);
             Refused(() => BindReadyBoundary(grownWait, grownWindow), "RECEIVE_READY_NOT_APPENDED");
             var grownReentry = RebindWait(grownWait, grownWindow);
             Need(grownReentry != null && grownReentry.ReadyRow == slots - 1, "RECEIVE_SELF_TEST_YIELD_SHIFT_SAME_ROW");

@@ -21,6 +21,10 @@ namespace RemoteMonitorMaster
         private CancellationTokenSource watchdogQuery; // The in-flight periodic check; Cancel() revokes it.
         // Consecutive rounds that ended without a clean completion and without any input; the third one ends the session.
         internal const int AbortResumeLimit = 3;
+        // An abort this long after the last resume starts a new count: isolated failures hours apart are not a streak.
+        internal static readonly TimeSpan AbortStreakWindow = TimeSpan.FromMinutes(30);
+        // A later Ready rejected before any input is offered again on the same 30 s ... 10 min back-off; 72 of them is about 12 hours.
+        internal const int ReadyDeferralLimit = 72;
         // A watchdog notice rejected before any input is offered again at an idle yield no sooner than this, so a
         // persistent pre-input rejection cannot re-activate the chat in a tight loop. A due check still yields at once.
         internal static readonly TimeSpan WatchdogNoticeRetryDelay = TimeSpan.FromSeconds(30);
@@ -184,6 +188,21 @@ namespace RemoteMonitorMaster
             return "RESUME";
         }
 
+        internal static int NextAbortCount(int consecutiveAborts, TimeSpan sinceResume)
+        {
+            return sinceResume >= AbortStreakWindow ? 1 : consecutiveAborts + 1;
+        }
+
+        // Ready follows the notice rule too. STOP ends the session with the rejection's own reason: the first Ready (the
+        // operator is at the PC), a conversation that no longer proves continuous, or too many deferrals in a row.
+        internal static string DecideAfterReady(bool clean, bool inputAttempted, bool firstReady, bool continuityLost, int deferrals)
+        {
+            var decision = DecideAfterNotice(clean, inputAttempted);
+            if (decision == "SENT") return decision;
+            if (decision != "DEFERRED") return "STATUS_READY_NOTICE_UNCERTAIN";
+            return firstReady || continuityLost || deferrals > ReadyDeferralLimit ? "STOP" : decision;
+        }
+
         // The abort notice follows the notice rule, but there is no later yield to defer it to: rejected before any
         // input ends the session as STATUS_REQUEST_STOPPED; attempted or contradictory ends it as uncertain. No retry.
         internal static string DecideAfterAbortNotice(bool clean, bool inputAttempted)
@@ -269,6 +288,7 @@ namespace RemoteMonitorMaster
             try
             {
                 Need(TryClaim(), "STATUS_SESSION_ALREADY_USED_OR_CANCELLED");
+                KeepAwake.Set(true); // This worker thread runs the whole session.
                 Need(log != null && stop != null && progress != null, "STATUS_REQUEST_INVALID");
                 Need(Thread.CurrentThread.GetApartmentState() == ApartmentState.MTA, "PROBE_REQUIRES_MTA");
                 // Fail before the expensive identity capture; OperationalTarget still performs its own check.
@@ -298,44 +318,76 @@ namespace RemoteMonitorMaster
                 Alive();
                 var statePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "RemoteMonitorMaster", "state", "roundtrip-seen-tokens.txt");
-                var store = new TokenStore(statePath);
+                TokenStore store;
+                try { store = new TokenStore(statePath); }
+                catch (InvalidDataException) { throw new MonitorException("STATUS_TOKEN_STATE_INVALID", "The used-code file is damaged."); }
                 var allocated = new HashSet<string>(StringComparer.Ordinal);
                 var marker = Allocate(store, allocated, firstMarker);
                 reported = marker;
                 ReceiveProbe.Baseline original = null, baseline = null;
                 var consecutiveAborts = 0;
+                var sinceResume = Stopwatch.StartNew();
                 var resumedBaselineCheck = false; // A resumed round re-proves reply absence for its new code.
                 void SendReady(string requestMarker)
                 {
-                    Alive();
-                    var notice = SupervisedSendTest.Consent.ForNotice("D" + requestMarker.Substring(1), SupervisedSendTest.ReadyNotice);
-                    Volatile.Write(ref activeNotice, notice);
-                    Alive();
-                    progress(CompletedRounds, "NOTICE_READY", requestMarker);
-                    target?.PrepareSend();
-                    var result = SupervisedSendTest.RunBoundObserved(window, log, notice.NoticeText,
-                        new System.Windows.Point(), notice, Stopped, snapshot =>
+                    var firstReady = original == null;
+                    for (var deferrals = 1; ; deferrals++)
+                    {
+                        Alive();
+                        var notice = SupervisedSendTest.Consent.ForNotice("D" + requestMarker.Substring(1), SupervisedSendTest.ReadyNotice);
+                        Volatile.Write(ref activeNotice, notice);
+                        Alive();
+                        progress(CompletedRounds, "NOTICE_READY", requestMarker);
+                        SupervisedSendTest.Outcome result = null;
+                        string reason;
+                        var continuityLost = false;
+                        try
                         {
-                            Alive();
-                            Need(process.Equals(snapshot.Process), "STATUS_PROCESS_CHANGED");
-                            if (original == null)
-                            {
-                                original = ReceiveProbe.CreateBaseline(snapshot, requestMarker, true);
-                            }
-                            else
-                            {
-                                ReceiveProbe.ValidateContinuity(original, snapshot);
-                            }
-                            // The next receive binds to this exact Ready, without swallowing a fast following command.
-                            // This is the send's own capture just before input, never an earlier wait's snapshot; a top
-                            // eviction as Ready is appended is then tolerated by ReceiveProbe.BindReadyBoundary.
-                            ReceiveProbe.RequireReadyAbsent(snapshot, requestMarker);
-                            baseline = ReceiveProbe.CreateBaseline(snapshot, requestMarker, true);
-                        });
-                    last = result.Message;
-                    Need(result.CleanCompletion, "STATUS_READY_NOTICE_UNCERTAIN");
-                    lock (sync) { attempts |= Flags(notice); Volatile.Write(ref activeNotice, null); }
-                    notice.Cancel();
+                            target?.PrepareSend(); // Idle gate and on-demand activation; a failure here is before any input.
+                            result = SupervisedSendTest.RunBoundObserved(window, log, notice.NoticeText,
+                                new System.Windows.Point(), notice, Stopped, snapshot =>
+                                {
+                                    Alive();
+                                    continuityLost = true;
+                                    Need(process.Equals(snapshot.Process), "STATUS_PROCESS_CHANGED");
+                                    if (original == null)
+                                    {
+                                        original = ReceiveProbe.CreateBaseline(snapshot, requestMarker, true);
+                                    }
+                                    else
+                                    {
+                                        ReceiveProbe.ValidateContinuity(original, snapshot);
+                                    }
+                                    // The next receive binds to this exact Ready, without swallowing a fast following command.
+                                    // This is the send's own capture just before input, never an earlier wait's snapshot; a top
+                                    // eviction as Ready is appended is then tolerated by ReceiveProbe.BindReadyBoundary.
+                                    ReceiveProbe.RequireReadyAbsent(snapshot, requestMarker);
+                                    baseline = ReceiveProbe.CreateBaseline(snapshot, requestMarker, true);
+                                    continuityLost = false;
+                                });
+                            last = result.Message;
+                            reason = result.Reason;
+                        }
+                        catch (MonitorException ex) when (result == null) { reason = ex.ReasonCode; }
+                        var decision = DecideAfterReady(result != null && result.CleanCompletion,
+                            Flags(notice) != 0 || (result != null && result.InputAttempted), firstReady, continuityLost, deferrals);
+                        // Uncertain delivery keeps the notice consent visible for the final summary.
+                        if (decision == "STATUS_READY_NOTICE_UNCERTAIN")
+                            throw new MonitorException(decision, "Master Ready was not confirmed. It is never retried.");
+                        lock (sync) { attempts |= Flags(notice); Volatile.Write(ref activeNotice, null); }
+                        notice.Cancel();
+                        if (decision == "SENT") break;
+                        Alive(); // A stop or target change during the attempt ends the session with its own reason.
+                        if (decision == "STOP")
+                            throw new MonitorException(reason ?? "UNKNOWN", "Master Ready was rejected before input.");
+                        // Nothing was typed, so this is not a resend. Periodic checks also wait until the Ready is out.
+                        var delay = WatchdogNoticeRetryAfter(deferrals);
+                        log.Write("INFO", "STATUS_READY_DEFERRED", AuditLog.Field("reason", reason ?? "UNKNOWN"),
+                            AuditLog.Field("consecutive", deferrals), AuditLog.Field("retry_seconds", (int)delay.TotalSeconds),
+                            AuditLog.Field("input_attempted", false));
+                        progress(CompletedRounds, "READY_DEFERRED:" + (reason ?? "UNKNOWN"), requestMarker);
+                        for (var wait = Stopwatch.StartNew(); wait.Elapsed < delay; Thread.Sleep(250)) Alive();
+                    }
                     log.Write("INFO", "MASTER_NOTICE_SENT", AuditLog.Field("stage", "READY"), AuditLog.Field("delivery_verified", false));
                     progress(CompletedRounds, "WATCHDOG:" + Watchdog.Summary(DateTime.Now), requestMarker);
                 }
@@ -612,7 +664,7 @@ namespace RemoteMonitorMaster
                         var confirmedParts = outcome?.Confirmed ?? 0;
                         var preparedParts = outcome?.Prepared ?? 0;
                         var failedPart = outcome?.FailedPart ?? 0;
-                        consecutiveAborts++;
+                        consecutiveAborts = NextAbortCount(consecutiveAborts, sinceResume.Elapsed);
                         var decision = DecideAfterAbort(Cancelled || stop(), uncertain, consecutiveAborts, AbortResumeLimit);
                         var resumed = decision == "RESUME" && TryReleaseAbortedRequest(consent, outcome);
                         // reason is kept for existing log readers and now carries the real abort reason (= abort_reason).
@@ -645,6 +697,7 @@ namespace RemoteMonitorMaster
                         baseline = null;
                         resumedBaselineCheck = !plainCommands;
                         if (plainCommands) SendReady(marker);
+                        sinceResume.Restart();
                         continue;
                     }
                     if (!FinishRequest(consent, outcome, nextBaseline))
@@ -686,7 +739,7 @@ namespace RemoteMonitorMaster
                 return "STATUS_SESSION_STOPPED — " + reason + "; completed=" + CompletedRounds +
                     ". No automatic retry or resume." + (last == null ? "" : Environment.NewLine + last);
             }
-            finally { Cancel(); }
+            finally { Cancel(); KeepAwake.Set(false); }
         }
 
         private static void RequireReplyAbsent(ProbeSnapshot snapshot, string marker)
@@ -724,6 +777,14 @@ namespace RemoteMonitorMaster
                 DecideAfterAbort(true, false, 1, AbortResumeLimit) == "STATUS_SESSION_CANCELLED" &&
                 DecideAfterAbort(true, false, AbortResumeLimit, AbortResumeLimit) == "STATUS_SESSION_CANCELLED",
                 "STATUS_SELFTEST_ABORT_DECISION");
+            Need(NextAbortCount(0, TimeSpan.Zero) == 1 && NextAbortCount(2, AbortStreakWindow - TimeSpan.FromTicks(1)) == 3 &&
+                NextAbortCount(2, AbortStreakWindow) == 1, "STATUS_SELFTEST_ABORT_STREAK");
+            Need(DecideAfterReady(true, true, true, false, 1) == "SENT" && DecideAfterReady(false, false, false, false, 1) == "DEFERRED" &&
+                DecideAfterReady(false, false, false, false, ReadyDeferralLimit) == "DEFERRED" &&
+                DecideAfterReady(false, false, false, false, ReadyDeferralLimit + 1) == "STOP" &&
+                DecideAfterReady(false, false, true, false, 1) == "STOP" && DecideAfterReady(false, false, false, true, 1) == "STOP" &&
+                DecideAfterReady(false, true, false, false, 1) == "STATUS_READY_NOTICE_UNCERTAIN" &&
+                DecideAfterReady(true, false, false, false, 1) == "STATUS_READY_NOTICE_UNCERTAIN", "STATUS_SELFTEST_READY_DECISION");
             RunWatchdogSelfTest(); // Pure; runs before the PC-status capture below.
             RunCleanPrefixSelfTest(); // Pure as well.
             var path = Path.Combine(directory, "status-session-tokens.txt");

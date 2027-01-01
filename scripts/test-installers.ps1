@@ -27,9 +27,9 @@ function Get-UninstallEntries {
 }
 
 function Invoke-Setup {
-    param([string]$Path, [string]$InstallDirectory)
+    param([string]$Path, [string]$InstallDirectory, [string]$Mode)
     $log = Join-Path $workRoot (([IO.Path]::GetFileNameWithoutExtension($Path)) + '-' + [Guid]::NewGuid().ToString('N') + '.log')
-    $arguments = "/CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RESTARTEXITCODE=3010 /LOG=`"$log`""
+    $arguments = "$Mode /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RESTARTEXITCODE=3010 /LOG=`"$log`""
     if ($InstallDirectory) { $arguments += " /DIR=`"$InstallDirectory`"" }
     $process = Start-Process -FilePath $Path -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
     # /RESTARTEXITCODE=3010 asks Setup to report a pending restart instead of restarting this PC.
@@ -135,7 +135,7 @@ try {
         foreach ($path in $preserved.Keys) { Set-Content -LiteralPath $path -Value $preserved[$path] -NoNewline -Encoding UTF8 }
 
         & (Join-Path $PSScriptRoot 'Test-InstallerWizard.ps1') -Setup $roleSpec.Installer -Mode '/ALLUSERS'
-        if ((Invoke-Setup -Path $roleSpec.Installer -InstallDirectory $installDirectory) -eq 3010) {
+        if ((Invoke-Setup -Path $roleSpec.Installer -InstallDirectory $installDirectory -Mode '/CURRENTUSER') -eq 3010) {
             Write-Host "$($roleSpec.Product): the installer reported exit 3010 (restart required) - reboot, then re-run this script. The upgrade and uninstall checks were not run."
             $restartRequired = $true
             break
@@ -170,6 +170,7 @@ try {
         }
 
         & (Join-Path $PSScriptRoot 'Test-InstallerWizard.ps1') -Setup $roleSpec.Installer -Mode '/CURRENTUSER' -ExpectedDirectory $installDirectory
+        # No mode switch, like a user double-clicking the new Setup: it must keep the existing per-user install.
         if ((Invoke-Setup -Path $roleSpec.Installer -InstallDirectory $null) -eq 3010) {
             Write-Host "$($roleSpec.Product): the same-version reinstall reported exit 3010 (restart required) - reboot, then re-run this script. The upgrade and uninstall checks were not run."
             $restartRequired = $true

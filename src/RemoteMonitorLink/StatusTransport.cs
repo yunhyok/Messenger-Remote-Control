@@ -12,7 +12,7 @@ using System.Threading.Tasks;
 namespace RemoteMonitorLink
 {
     // A fault raised while serving one client (the PowerSI collection callback or this client's response
-    // preparation) ends that connection only. Accept-loop and listener faults still stop the server.
+    // preparation) ends that connection only, and a lost listener is opened again: nobody is at the PC to press Start.
     internal sealed class ClientRequestFailedException : IOException
     {
         internal ClientRequestFailedException(string message, Exception inner) : base(message, inner) { }
@@ -21,6 +21,7 @@ namespace RemoteMonitorLink
     internal sealed class StatusServer : IDisposable
     {
         private const int ClientDeadlineMilliseconds = 8000;
+        private const int ListenerRetryMilliseconds = 1000;
         private readonly object gate = new object();
         private readonly SlaveIdentity identity;
         private readonly IPAddress address;
@@ -46,6 +47,8 @@ namespace RemoteMonitorLink
             this.vision = vision?.Clone();
             this.collectPowerSi = collectPowerSi;
         }
+
+        internal Func<MachineStatus> CaptureStatus = MachineStatus.Capture; // Self-tests replace it to inject a failure.
 
         internal event Action<string> Activity;
         internal event Action<MachineStatus> StatusCaptured;
@@ -87,11 +90,42 @@ namespace RemoteMonitorLink
             }
             Close(clientToClose);
             lifetime.Cancel();
-            if (listenerToStop != null)
+            if (listenerToStop != null) StopListener(listenerToStop);
+        }
+
+        internal void FailListenerForTest()
+        {
+            lock (gate) listener.Stop();
+        }
+
+        // The same address and port until they can be bound again (adapter or driver restart), or null after Dispose.
+        private async Task<TcpListener> ReopenAsync(TcpListener failed)
+        {
+            StopListener(failed);
+            while (true)
             {
-                try { listenerToStop.Stop(); }
-                catch (SocketException) { }
+                try { await Task.Delay(ListenerRetryMilliseconds, lifetime.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return null; }
+                var replacement = new TcpListener(address, Port);
+                try { replacement.Start(); }
+                catch (SocketException)
+                {
+                    StopListener(replacement);
+                    continue;
+                }
+                lock (gate)
+                {
+                    if (!disposed) return listener = replacement;
+                }
+                StopListener(replacement);
+                return null;
             }
+        }
+
+        private static void StopListener(TcpListener value)
+        {
+            try { value.Stop(); }
+            catch (SocketException) { }
         }
 
         private async Task RunAsync(TcpListener runningListener)
@@ -105,15 +139,16 @@ namespace RemoteMonitorLink
                     {
                         client = await runningListener.AcceptTcpClientAsync().ConfigureAwait(false);
                     }
-                    catch (ObjectDisposedException)
+                    catch (Exception exception) when (exception is SocketException || exception is ObjectDisposedException)
                     {
                         if (IsDisposed()) break;
-                        throw;
-                    }
-                    catch (SocketException)
-                    {
-                        if (IsDisposed()) break;
-                        throw;
+                        // A peer that left before it was accepted says nothing about the listener.
+                        if ((exception as SocketException)?.SocketErrorCode == SocketError.ConnectionReset) continue;
+                        Notify("LISTENER_RETRY");
+                        runningListener = await ReopenAsync(runningListener).ConfigureAwait(false);
+                        if (runningListener == null) break;
+                        Notify("LISTENING");
+                        continue;
                     }
 
                     lock (gate)
@@ -134,7 +169,7 @@ namespace RemoteMonitorLink
                     }
                     catch (Exception exception)
                     {
-                        if (!IsDisposed() && !IsClientFailure(exception)) throw;
+                        if (!IsDisposed() && !IsClientFailure(exception)) Notify("RESPONSE_FAILED");
                         Notify("CLIENT_REJECTED");
                     }
                     finally
@@ -192,7 +227,7 @@ namespace RemoteMonitorLink
                 if (powerSiOnly) deadline.CancelAfter(PowerSiReport.RequestDeadlineMilliseconds);
 
                 Notify("STATUS_CAPTURING");
-                var status = MachineStatus.Capture();
+                var status = CaptureStatus();
                 var processes = await ProcessInventory.CaptureAsync(deadline.Token, powerSiOnly).ConfigureAwait(false);
                 deadline.Token.ThrowIfCancellationRequested();
                 PowerSiObservation powerSi = null;
@@ -207,7 +242,10 @@ namespace RemoteMonitorLink
                         try
                         {
                             // The callback reserves its first 100 seconds for collection; the request token leaves response grace.
-                            powerSiReport = await collectPowerSi(processes, deadline.Token).ConfigureAwait(false);
+                            // A Master that stopped waiting ends it early, so the next query is not kept behind it.
+                            var socket = client.Client;
+                            using (new Timer(_ => CancelWhenClosed(socket, deadline), null, 1000, 1000))
+                                powerSiReport = await collectPowerSi(processes, deadline.Token).ConfigureAwait(false);
                             if (powerSiReport == null) throw new InvalidDataException("PowerSI report is missing.");
                             powerSiReport = powerSiReport.ForTransportCapacity();
                             powerSiReport.Validate();
@@ -251,6 +289,17 @@ namespace RemoteMonitorLink
                 if (powerSiReport != null)
                     await powerSiReport.WriteFramedAsync(secure, deadline.Token).ConfigureAwait(false);
             }
+        }
+
+        // The Master sends nothing after its one request, so a readable socket without data is its FIN or RST.
+        private static void CancelWhenClosed(Socket socket, CancellationTokenSource request)
+        {
+            try
+            {
+                if (socket.Poll(0, SelectMode.SelectRead) && socket.Available == 0) request.Cancel();
+            }
+            catch (SocketException) { }
+            catch (ObjectDisposedException) { } // The request ended between two ticks.
         }
 
         private bool IsDisposed()

@@ -636,6 +636,7 @@ namespace RemoteMonitorMaster
                 case "VISION_INVALID_RESPONSE": case "VISION_FAILED": return "LM Studio 모델 오류 또는 응답 형식 불일치; 로드된 이미지 모델과 서버 로그를 확인하세요";
                 case "VISION_TIMEOUT": case "TARGET_TIMEOUT": return "제한 시간 내 수집하지 못했습니다";
                 case "SC_MINIMIZED": return "PowerSI 최소화 상태; 창을 직접 준비하세요";
+                case "SC_AMBIGUOUS_WINDOW": return "PowerSI에 대화상자 등 다른 창이 함께 열려 있어 대상을 정하지 못했습니다; Slave 화면에서 확인하세요";
                 case "SC_DESKTOP_UNAVAILABLE": return "Slave 데스크톱 잠금 또는 연결 상태를 확인하세요";
                 case "SC_IDENTITY": case "SC_NOT_RUNNING": case "SC_WINDOW_CHANGED": return "대상 종료 또는 식별 변경; 새로 조회하세요";
                 case "AUTO_COPY_WINDOW_CHANGED": return "대상 종료 또는 창 상태 변경; 새로 조회하세요";
@@ -1232,7 +1233,8 @@ namespace RemoteMonitorMaster
             dock.BufferCode = "BUFFER_OUTPUT_NO_HWND";
             var slaveShapes = Rendered(Fallback(89, "UNAVAILABLE", PowerDcModeCode, null), dock,
                 Fallback(88, "UNAVAILABLE", "BUFFER_OUTPUT_NO_HWND", null));
-            Check(RecoveryAdvice("BUFFER_OUTPUT_NO_HWND") == noHwnd && Occurrences(slaveShapes, powerDcLine) == 1 &&
+            Check(RecoveryAdvice("SC_AMBIGUOUS_WINDOW") != UnknownAdvice &&
+                RecoveryAdvice("BUFFER_OUTPUT_NO_HWND") == noHwnd && Occurrences(slaveShapes, powerDcLine) == 1 &&
                 Occurrences(slaveShapes, "직접 읽기: ") == 1 && slaveShapes.Contains("직접 읽기: " + noHwnd + " [code BUFFER_OUTPUT_NO_HWND]") &&
                 Occurrences(slaveShapes, noHwnd) == 2 &&
                 slaveShapes.Contains("LLM 미설정(VISION_NOT_CONFIGURED), 대체 복사(마지막 결과: AUTO_COPY_BODY_UNCONFIRMED)도 실패했습니다. " + relearn) &&
