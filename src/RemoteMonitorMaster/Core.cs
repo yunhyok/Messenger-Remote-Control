@@ -355,6 +355,16 @@ namespace RemoteMonitorMaster
             }
         }
 
+        // A new session holds the file again, so attaching the log elsewhere cannot make one of its writes fail.
+        public void Reopen()
+        {
+            lock (sync)
+            {
+                if (disposed) throw new ObjectDisposedException(nameof(AuditLog));
+                if (writer == null) writer = OpenWriter(FileMode.Append);
+            }
+        }
+
         public void Dispose()
         {
             lock (sync)
@@ -551,6 +561,7 @@ namespace RemoteMonitorMaster
                 RoundTripTest.RunSelfTest(directory);
                 RoundTripSession.RunSelfTest(directory);
                 StatusSession.RunSelfTest(directory);
+                ReceiveForm.RunSelfTest();
                 PcStatusReport.RunSelfTest();
                 ReadOnlyCommands.RunSelfTest(directory);
                 PowerSiOutputHistory.RunSelfTest();
@@ -654,6 +665,14 @@ namespace RemoteMonitorMaster
                 Require(after.StartsWith(before, StringComparison.Ordinal) && after.Contains("TEST_AFTER_RELEASE") &&
                     !after.Contains("TEST_BLOCKED_APPEND") && File.ReadAllLines(audit.FilePath).Length == 2,
                     "late append replaced or corrupted the completed log");
+                audit.Reopen();
+                audit.Reopen();
+                using (var upload = new FileStream(audit.FilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    audit.Write("INFO", "TEST_AFTER_REOPEN");
+                audit.ReleaseFile();
+                RequireLogFileReleased(audit);
+                Require(File.ReadAllText(audit.FilePath).StartsWith(after, StringComparison.Ordinal) &&
+                    File.ReadAllLines(audit.FilePath).Length == 3, "reopen replaced or corrupted the completed log");
                 audit.Dispose();
                 audit.Dispose();
                 blocked = false;

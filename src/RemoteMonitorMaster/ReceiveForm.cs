@@ -247,7 +247,7 @@ namespace RemoteMonitorMaster
             {
                 // 사용자가 직접 닫을 때만 확인합니다. 프로그램 Close(CloseReason.None)는 기존 동작 그대로입니다.
                 if (busy && args.CloseReason == CloseReason.UserClosing &&
-                    MessageBox.Show(this, "회신 전송이 진행 중입니다. 지금 닫으면 남은 PART를 보내지 않고 중단합니다.\r\n\r\n중단하고 닫을까요?",
+                    MessageBox.Show(this, "운용 중입니다(명령 대기·조회·회신·watchdog). 지금 닫으면 아직 보내지 않은 내용은 보내지 않고 운용을 끝냅니다.\r\n\r\n중단하고 닫을까요?",
                         Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
                 {
                     args.Cancel = true;
@@ -255,7 +255,8 @@ namespace RemoteMonitorMaster
                 }
                 closing = true;
                 Stop(roundTrip ? "CLOSING - waiting for the current call" : "CLOSING - waiting for the current read");
-                if (busy) args.Cancel = true;
+                // A worker must return before the form goes away, but Windows shutdown/logoff is never vetoed for it.
+                if (busy && args.CloseReason != CloseReason.WindowsShutDown) args.Cancel = true;
             };
             SetStatus(roundTrip ? (operating ? (plainCommands ? "시작 전 — 첫 READY 전에는 휴대폰에서 명령어를 보내지 마세요."
                 : "시작 전 — 첫 READY까지 휴대폰에서 보내지 마세요. 이후에는 Stop 전까지 반복합니다.")
@@ -351,6 +352,7 @@ namespace RemoteMonitorMaster
             confirmation.Checked = false;
             try
             {
+                log.Reopen(); // An earlier session or query released the file; hold it again so a reader cannot block a write.
                 if (operating) Threading.Volatile.Write(ref statusSession, new StatusSession(marker, true, slave, plainCommands));
                 else if (roundTrip) Threading.Volatile.Write(ref session, new RoundTripSession(marker, secondMarker, true, pcStatus, slave));
                 if (EnvironmentChanged(approvedEnvironmentRevision)) { Stop("ENVIRONMENT_CHANGED - " + environmentReason); return; }
@@ -655,6 +657,16 @@ namespace RemoteMonitorMaster
                     " 남은 부분을 보내지 않고 새 Ready를 보냅니다." + (why == null ? "" : " " + why) +
                     "\r\n" + Explain("STATUS_REQUEST_ABORTED_CLEAN_PREFIX");
             }
+            else if (phase.StartsWith("READY_DEFERRED:", StringComparison.Ordinal))
+            {
+                // 입력 전에 거절된 Ready만 여기로 옵니다. 세션은 계속되며 같은 안내를 30초~10분 간격으로 다시 시도합니다.
+                code.Text = "WAIT";
+                var reason = phase.Substring("READY_DEFERRED:".Length);
+                SetStatus("Master Ready를 아직 보내지 못했습니다 (사유: " + reason + "). 자동으로 다시 시도합니다.", false);
+                SetInteractionNotice("운용 유지 중 — 새 세션을 시작할 필요가 없습니다. PC 입력을 멈추면 다음 시도에서 전송합니다.");
+                details.Text = "입력 전에 보류되어 전송된 내용이 없습니다. 30초에서 최대 10분 간격으로 다시 시도하며, watchdog 확인은 Ready 전송 뒤에 이어집니다.\r\n" +
+                    ReasonLine(reason);
+            }
             else if (phase == "NOTICE_READY" || phase == "NOTICE_BUSY")
             {
                 code.Text = "WAIT";
@@ -936,6 +948,9 @@ namespace RemoteMonitorMaster
             {
                 case "RECEIVE_NO_TARGET":
                     return "5초 안에 KI-Messenger의 나와의 대화 창을 클릭하지 않았습니다. 이 창을 닫고 다시 연 뒤 Start를 누르고 5초 안에 대화 창 제목 표시줄을 한 번 클릭하세요.";
+                case "RECEIVE_TARGET_CLOSED":
+                case "STATUS_WINDOW_UNAVAILABLE":
+                    return "선택한 대화창이 닫혔거나 읽을 수 없습니다. 대화창을 다시 열고 새 세션을 시작하세요.";
                 case "PROBE_NOT_KI_MESSENGER":
                     return "선택한 창이 KI-Messenger가 아닙니다. 새 세션에서 나와의 대화 창을 클릭하세요.";
                 case "TARGET_INITIAL_FOREGROUND_REQUIRED":
@@ -954,6 +969,16 @@ namespace RemoteMonitorMaster
                     return "잠금 화면·보안 데스크톱 상태여서 입력할 수 없습니다. 잠금을 해제한 뒤 새 세션을 시작하세요. 자동 재개는 하지 않습니다.";
                 case "RECEIVE_READY_BOUNDARY_CHANGED":
                     return "메신저 화면의 Master Ready 표시가 접수 당시와 달라져 회신을 중단했습니다. 남은 부분은 보내지 않았습니다.";
+                case "STATUS_READY_NOTICE_UNCERTAIN":
+                    return "Master Ready 전송이 불확실하게 끝나 세션을 중단했습니다. 대화창 입력란에 초안이 남았는지, Ready가 보였는지 확인한 뒤 새 세션을 시작하세요.";
+                case "RECEIVE_READY_ALREADY_PRESENT":
+                case "RECEIVE_READY_BOUNDARY_AMBIGUOUS":
+                case "STATUS_REPLY_ALREADY_PRESENT":
+                    return "새로 쓸 번호와 같은 안내나 답장이 대화 기록에 이미 있어 중단했습니다. 새 세션을 시작하면 다른 번호를 사용합니다.";
+                case "STATUS_CODE_POOL_EXHAUSTED":
+                    return "사용하지 않은 번호가 남아 있지 않습니다. 로그 폴더의 최신 로그를 첨부해 문의하세요.";
+                case "STATUS_TOKEN_STATE_INVALID":
+                    return "사용한 번호 기록 파일이 손상되어 시작할 수 없습니다. %LOCALAPPDATA%\\RemoteMonitorMaster\\state\\roundtrip-seen-tokens.txt의 이름을 바꿔 보관한 뒤 새 세션을 시작하세요.";
                 case "RECEIVE_READY_NOT_OBSERVED":
                 case "RECEIVE_READY_NOT_APPENDED":
                     return "보낸 Master Ready가 대화 기록의 마지막 줄로 확인되지 않았습니다. 메신저 연결 상태를 확인한 뒤 새 세션을 시작하세요.";
@@ -961,10 +986,14 @@ namespace RemoteMonitorMaster
                     return "60초 안에 새 메시지가 도착하지 않았습니다. READY 뒤 휴대폰에서 한 번 보낸 다음 새 세션을 시작하세요.";
                 case "RECEIVE_PHASE_TIME_LIMIT":
                     return "화면 읽기 한 단계가 15초를 넘었습니다. 대화 기록이 매우 길면 새 대화를 사용하세요.";
+                case "RECEIVE_READ_FAILED":
+                case "PAIR_SNAPSHOT_INCOMPLETE":
+                    return "대화창 내용을 끝까지 읽지 못했습니다. KI-Messenger가 응답하는지 확인한 뒤 새 세션을 시작하세요.";
                 case "STATUS_REQUEST_STOPPED":
                     return "자동 입력·전송이 시작된 뒤 이번 요청이 중단되어 다음 요청을 시작하지 않았습니다. 전달 여부는 확인되지 않으며 자동 재시도는 하지 않습니다. 휴대폰 수신을 직접 확인하고 새 세션을 시작하세요.";
                 case "STATUS_REQUEST_ABORT_LIMIT":
-                    return "요청이 연속 " + StatusSession.AbortResumeLimit + "회 중단되어 세션을 끝냈습니다. 새 세션을 시작하세요.";
+                    return "요청이 연속 " + StatusSession.AbortResumeLimit + "회 중단되어 세션을 끝냈습니다(" +
+                        (int)StatusSession.AbortStreakWindow.TotalMinutes + "분 넘게 정상 대기한 뒤의 중단은 새로 셉니다). 새 세션을 시작하세요.";
                 case "STATUS_WATCHDOG_NOTICE_UNCERTAIN":
                     return "watchdog 알림 전송이 불확실하게 끝나 세션을 중단했습니다. 대화창에서 알림이 보였는지 확인한 뒤 새 세션을 시작하세요.";
                 case "STATUS_REQUEST_ABORTED_CLEAN_PREFIX": // STATUS_REQUEST_ABORTED resume_rule=CLEAN_PREFIX
@@ -990,9 +1019,14 @@ namespace RemoteMonitorMaster
                 case "TARGET_WINDOW_OR_PID_CHANGED":
                 case "TARGET_PROCESS_IDENTITY_CHANGED":
                     return "선택한 대화창이 닫히거나 이동·변경되었습니다. 창을 움직이지 말고 새 세션을 시작하세요.";
+                case "TARGET_LAST_INPUT_UNAVAILABLE":
+                    return "Windows에서 마지막 PC 입력 시각을 읽지 못했습니다. 새 세션을 시작하고, 반복되면 로그를 첨부해 문의하세요.";
+                case "TARGET_RESTORE_BOUNDS_CHANGED":
+                    return "최소화된 대화창을 복원했지만 처음 선택한 위치·크기와 달라 중단했습니다. 대화창을 원하는 위치에 둔 뒤 새 세션을 시작하세요.";
+                case "RECEIVE_BEGIN_FAILED":
+                    return "시작하지 못했습니다. 로그 파일을 열어 둔 프로그램(첨부 중인 메신저·편집기)이 있으면 닫고 새 세션을 시작하세요. 반복되면 최신 로그를 첨부해 문의하세요.";
                 case "STATUS_SESSION_FAILED":
                 case "RECEIVE_FAILED":
-                case "RECEIVE_BEGIN_FAILED":
                     return "예상하지 못한 오류로 중단했습니다. 로그 폴더의 최신 로그를 첨부해 문의하세요.";
             }
             // 회신 직전 재관찰 실패는 감싼 수신 사유 코드의 설명을 씁니다(예: ..._RECEIVE_ACCEPTED_CANDIDATE_LOST).
@@ -1003,9 +1037,22 @@ namespace RemoteMonitorMaster
             // RECEIVE_HISTORY_SHIFTED와 RECEIVE_READY_SHIFTED는 위 switch에서 먼저 처리되므로 이 일반 중단 문구는 받지 않습니다.
             if (reason.StartsWith("RECEIVE_HISTORY_", StringComparison.Ordinal))
                 return "대화 기록의 구조가 바뀌어 안전을 위해 중단했습니다. 메시지 삭제·재정렬이 없었는지 확인하고 새 세션을 시작하세요.";
+            if (reason.StartsWith("SEND_", StringComparison.Ordinal))
+                return "전송 직전 안전 검사(앞면 창·시간 15초·입력란·커서·보내기 버튼)를 통과하지 못했습니다. 팝업과 PC 입력이 없는지 확인하세요.";
             if (reason.StartsWith("ENVIRONMENT_CHANGED", StringComparison.Ordinal))
                 return "잠금·세션 전환·절전이 감지되어 중단했습니다. 자동으로 다시 시작하지 않습니다.";
             return null;
+        }
+
+        // Reason codes a session can end or wait with must tell the operator what to do; an unknown code stays bare.
+        internal static void RunSelfTest()
+        {
+            foreach (var reason in new[] { "STATUS_READY_NOTICE_UNCERTAIN", "STATUS_TOKEN_STATE_INVALID", "STATUS_WINDOW_UNAVAILABLE",
+                "STATUS_CODE_POOL_EXHAUSTED", "STATUS_REPLY_ALREADY_PRESENT", "STATUS_REQUEST_ABORT_LIMIT", "RECEIVE_TARGET_CLOSED",
+                "RECEIVE_READ_FAILED", "RECEIVE_READY_ALREADY_PRESENT", "RECEIVE_READY_BOUNDARY_AMBIGUOUS", "PAIR_SNAPSHOT_INCOMPLETE",
+                "TARGET_RESTORE_BOUNDS_CHANGED", "TARGET_LAST_INPUT_UNAVAILABLE", "SEND_TIME_LIMIT", "RECEIVE_BEGIN_FAILED" })
+                if (string.IsNullOrEmpty(Explain(reason))) throw new InvalidOperationException("Stop reason not explained: " + reason);
+            if (Explain("UNLISTED_TEST_CODE") != null) throw new InvalidOperationException("Unknown stop reason was explained.");
         }
 
         private void SetStatus(string message, bool ready)

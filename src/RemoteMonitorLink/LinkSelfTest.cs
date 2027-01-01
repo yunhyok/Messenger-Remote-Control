@@ -26,6 +26,7 @@ namespace RemoteMonitorLink
             LocalVisionClient.SelfTest();
             PowerSiVision.SelfTest();
             TestMalformedParsing();
+            KeepAwake.SelfTest();
 
             string directory = Path.Combine(Path.GetTempPath(), "RemoteMonitorLink-" + Guid.NewGuid().ToString("N"));
             string identityPath = Path.Combine(directory, "identity.dat");
@@ -52,6 +53,8 @@ namespace RemoteMonitorLink
                     TestLoopback(identity);
                     TestReportLoopback(identity);
                     TestCollectFailureIsolation(identity);
+                    TestListenerRecovery(identity);
+                    TestMasterDisconnect(identity);
                     TestLargeReportTls(identity);
                     TestActiveCancellation(identity);
                     TestDeadline(identity);
@@ -231,6 +234,90 @@ namespace RemoteMonitorLink
                 server.Dispose();
                 if (!server.Completion.Wait(2000))
                     throw new InvalidOperationException("Collection-failure status server did not stop promptly.");
+            }
+        }
+
+        // An unattended Slave keeps serving the same port after a failed capture and after its listener was lost.
+        private static void TestListenerRecovery(SlaveIdentity identity)
+        {
+            int listening = 0, retries = 0, responseFailed = 0, stopped = 0;
+            var server = new StatusServer(identity, IPAddress.Loopback, 0);
+            server.Activity += delegate(string code)
+            {
+                if (code == "LISTENING") Interlocked.Increment(ref listening);
+                if (code == "LISTENER_RETRY") Interlocked.Increment(ref retries);
+                if (code == "RESPONSE_FAILED") Interlocked.Increment(ref responseFailed);
+                if (code == "STOPPED") Interlocked.Increment(ref stopped);
+            };
+            try
+            {
+                server.Start();
+                int port = server.Port;
+                SlaveEndpoint endpoint = SlaveEndpoint.Parse(identity.CreatePairing(IPAddress.Loopback, port));
+                Func<MachineStatus> capture = server.CaptureStatus;
+                server.CaptureStatus = delegate { throw new InvalidOperationException("capture boom"); };
+                ExpectFailure<IOException>(() => StatusClient.QueryAsync(endpoint, CancellationToken.None),
+                    "A failed capture returned a status.");
+                server.CaptureStatus = capture;
+                StatusClient.QueryAsync(endpoint, CancellationToken.None).GetAwaiter().GetResult().Validate();
+                if (Volatile.Read(ref responseFailed) != 1)
+                    throw new InvalidOperationException("A failed capture was not reported.");
+
+                server.FailListenerForTest();
+                if (!SpinWait.SpinUntil(() => Volatile.Read(ref listening) == 2, 10000) ||
+                    Volatile.Read(ref retries) != 1 || server.Port != port)
+                    throw new InvalidOperationException("A lost listener was not opened again on its port.");
+                StatusClient.QueryAsync(endpoint, CancellationToken.None).GetAwaiter().GetResult().Validate();
+                if (Volatile.Read(ref stopped) != 0)
+                    throw new InvalidOperationException("Listener recovery looked like a stop.");
+
+                server.FailListenerForTest();
+                if (!SpinWait.SpinUntil(() => Volatile.Read(ref retries) == 2, 5000))
+                    throw new InvalidOperationException("The second listener failure was not noticed.");
+            }
+            finally
+            {
+                server.Dispose(); // Also while it waits to open the listener again.
+                if (!server.Completion.Wait(2000))
+                    throw new InvalidOperationException("Recovering status server did not stop promptly.");
+            }
+        }
+
+        // A Master that gave up must not keep the single client slot until the 100-second collection ends.
+        private static void TestMasterDisconnect(SlaveIdentity identity)
+        {
+            int entered = 0, cancelled = 0;
+            Func<ProcessInventory, CancellationToken, Task<PowerSiReport>> collect = async delegate(
+                ProcessInventory inventory, CancellationToken cancellation)
+            {
+                Interlocked.Increment(ref entered);
+                try { await Task.Delay(Timeout.Infinite, cancellation).ConfigureAwait(false); }
+                catch (OperationCanceledException) { Interlocked.Increment(ref cancelled); throw; }
+                return null;
+            };
+            var server = new StatusServer(identity, IPAddress.Loopback, 0, null, collect);
+            try
+            {
+                server.Start();
+                SlaveEndpoint endpoint = SlaveEndpoint.Parse(identity.CreatePairing(IPAddress.Loopback, server.Port));
+                using (var cancellation = new CancellationTokenSource())
+                {
+                    Task<MachineStatus> query = StatusClient.QueryAsync(endpoint, cancellation.Token, true);
+                    if (!SpinWait.SpinUntil(() => Volatile.Read(ref entered) == 1, 8000) ||
+                        SpinWait.SpinUntil(() => Volatile.Read(ref cancelled) != 0, 2500))
+                        throw new InvalidOperationException("A waiting Master did not keep its collection running.");
+                    cancellation.Cancel();
+                    ExpectFailure<OperationCanceledException>(() => query, "A cancelled query returned a report.");
+                }
+                if (!SpinWait.SpinUntil(() => Volatile.Read(ref cancelled) == 1, 4000))
+                    throw new InvalidOperationException("A disconnected Master kept the collection running.");
+                StatusClient.QueryAsync(endpoint, CancellationToken.None).GetAwaiter().GetResult().Validate();
+            }
+            finally
+            {
+                server.Dispose();
+                if (!server.Completion.Wait(2000))
+                    throw new InvalidOperationException("Disconnect status server did not stop promptly.");
             }
         }
 

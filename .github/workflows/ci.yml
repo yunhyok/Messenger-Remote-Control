@@ -30,6 +30,9 @@ jobs:
         run: |
           $version = ([xml](Get-Content src\RemoteMonitorSlave\RemoteMonitorSlave.csproj -Raw)).Project.PropertyGroup.Version
           if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid source version.' }
+          # The release body starts with this file, so a stale summary must fail before anything is built.
+          $summary = Get-Content -LiteralPath docs\RELEASE-NOTES.md -TotalCount 1 -Encoding UTF8
+          if ($summary -cne "## v$version") { throw "docs/RELEASE-NOTES.md must start with '## v$version'." }
           "value=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
       - name: Release build, self-tests, and ZIP packages
         shell: powershell
@@ -112,19 +115,24 @@ jobs:
           )
           gh api --method POST "repos/$env:GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$env:RELEASE_TAG" -f "sha=$env:GITHUB_SHA" --silent
           if ($LASTEXITCODE -ne 0) { throw 'Unable to create a new release tag at the workflow commit.' }
+          $changes = Get-Content -LiteralPath docs\RELEASE-NOTES.md -Raw -Encoding UTF8
           $notes = @(
+            $changes.Trim(),
+            '',
+            '---',
+            '',
             "PowerSI on-demand messenger reports and offline Master/Slave installers, built from commit $env:GITHUB_SHA (source version $version, protocol 0.3.0).",
             '',
-            'Commands: help, total status, pwrsi. Pending targets return only their name, PID and Pending. The first acquired Output for each Slave certificate/session/PID/start-time/source-family identity is sent in full; later queries send only newly appended Output. Each multipart message is at most 1,400 characters.',
+            'Commands: help, total status, pwrsi, watchdog on/off. Pending targets return only their name, PID and Pending. Each Output is compared with the last completed report; a reply shows the new text, at most its last 3,000 characters per target, in messages of at most 1,400 characters.',
             '',
-            'The changes of this version, their field-verification level and the log fields to check are listed in HANDOFF.md section 5 and README.md at this tag; docs/REVIEW-2026-09-21-v0.3.3.md holds the review record and the Win7 field measurements. Acceptance, fresh-send and output-history rules are unchanged since v0.3.0.',
+            'Field-verification level and the log fields to check are listed in HANDOFF.md section 5 at this tag; docs/REVIEW-*.md hold the review records.',
             '',
-            "Upgrade only Master to v$version if desired; Slave v0.3.0 through v$version remain compatible with protocol 0.3.0. Pairing files, settings and output history are preserved. Display scaling of 100 % is recommended on the Slave.",
+            "Slave v0.3.0 or later and Master v0.3.x interoperate (protocol 0.3.0). Pairing files, settings and output history are preserved. Display scaling of 100 % is recommended on the Slave.",
             '',
             "Download the installer for each role; portable ZIPs are optional. The Master installer embeds Microsoft .NET Framework 4.8. See [installation and operation](https://github.com/$env:GITHUB_REPOSITORY/blob/$env:RELEASE_TAG/INSTALL.md) and SHA256SUMS.txt.",
             '',
             'This release workflow passed both Release builds, actual EXE self-tests, package checks and both installer install/repair/uninstall/settings-preservation checks on a GitHub Windows Server runner. CI does not substitute for actual Win7/Win11, non-100 % display scaling or a clean offline PC missing .NET 4.8. Real Win7 KI-Messenger behavior of this version remains field-unverified; see WIN7-TEST.md and SLAVE-TEST.md for the short field checks.'
           )
-          $notes | Set-Content -LiteralPath release-notes.md -Encoding UTF8
+          [IO.File]::WriteAllText("$PWD\release-notes.md", ($notes -join "`n")) # UTF-8 without the BOM Set-Content adds.
           gh release create $env:RELEASE_TAG --verify-tag --latest --target $env:GITHUB_SHA --title "Messenger Remote Control $env:RELEASE_TAG" --notes-file release-notes.md @files
           if ($LASTEXITCODE -ne 0) { throw 'gh release publish failed.' }

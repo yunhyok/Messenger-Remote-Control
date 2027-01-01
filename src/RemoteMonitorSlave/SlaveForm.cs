@@ -270,6 +270,7 @@ namespace RemoteMonitorSlave
                 running.Start();
                 pairingText = identity.CreatePairing(bind, running.Port);
                 pairing.Text = pairingText;
+                KeepAwake.Set(true); // The UI thread holds the request while listening.
                 log.Write("LISTEN_STARTED");
                 _ = WatchServer(running);
             }
@@ -278,7 +279,10 @@ namespace RemoteMonitorSlave
                 if (!closing)
                 {
                     StopServer();
-                    ShowActivity("시작 실패: " + ex.GetType().Name + " — 선택한 IP, 포트 사용 여부와 로그를 확인하세요.");
+                    // Only the identity file is read as data here. It is never replaced silently: the Master pinned it.
+                    ShowActivity(ex is InvalidDataException
+                        ? "시작 실패: 인증 파일(identity.dat)을 읽을 수 없습니다. " + dataPath + " 폴더에서 이 파일을 다른 곳으로 옮기고 다시 시작하면 새로 만들어집니다. 그 뒤 연결파일을 새로 내보내 Master에 다시 등록하세요."
+                        : "시작 실패: " + ex.GetType().Name + " — 선택한 IP, 포트 사용 여부와 로그를 확인하세요.");
                     try { log.Write("LISTEN_FAILED"); } catch { }
                 }
             }
@@ -315,6 +319,7 @@ namespace RemoteMonitorSlave
             if (oldServer != null && oldActivity != null) oldServer.Activity -= oldActivity;
             if (oldServer != null && oldSnapshot != null) oldServer.StatusCaptured -= oldSnapshot;
             oldServer?.Dispose();
+            KeepAwake.Set(false);
             identity?.Dispose();
             identity = null;
             pairingText = null;
@@ -356,6 +361,9 @@ namespace RemoteMonitorSlave
             {
                 case "LISTENING":
                     ShowActivity("LISTENING — " + address.SelectedItem + ":" + source.Port + " 수신 중");
+                    break;
+                case "LISTENER_RETRY":
+                    ShowActivity("수신 대기가 끊겨 같은 주소로 다시 여는 중입니다 (LISTENER_RETRY). 자동으로 반복하므로 Slave 시작을 다시 누를 필요가 없습니다.");
                     break;
                 case "CLIENT_CONNECTED":
                     lastRequestFailure = null;
@@ -1120,8 +1128,10 @@ namespace RemoteMonitorSlave
                             }
                             RecordTargetFailure(sample, "TARGET_TIMEOUT");
                         }
-                        catch (Exception error) when (IsExpectedCollectionFailure(error))
+                        catch (Exception error) // Whatever went wrong with this PID, the other PIDs are still reported.
                         {
+                            if (!IsExpectedCollectionFailure(error))
+                                log.Write("OUTPUT_TARGET_UNEXPECTED", "pid=" + sample.Process.Pid + " " + SlaveLog.Describe(error));
                             RecordTargetFailure(sample, error is InvalidDataException ? LogValue(error.Message) : "TARGET_FAILED");
                         }
                         finally
@@ -2247,6 +2257,7 @@ namespace RemoteMonitorSlave
             {
                 Directory.CreateDirectory(directory);
                 VisionSettingsStore.SelfTest(directory);
+                SlaveLog.SelfTest(directory);
                 using (var settingsForm = new LocalVisionSettingsForm(new LocalVisionSettings()))
                 {
                     var thinkingNote = settingsForm.Controls.OfType<Label>().Single(label => label.AccessibleName == "thinking 비활성화 요청과 실제 적용 여부 구분");
@@ -2394,6 +2405,9 @@ namespace RemoteMonitorSlave
                         form.ApplyActivity(currentServer, "LISTENING");
                         if (!form.state.Text.Contains("LISTENING") || !form.state.Text.Contains("Master LOG READY"))
                             throw new InvalidOperationException("Slave listening activity was not visible.");
+                        form.ApplyActivity(currentServer, "LISTENER_RETRY");
+                        if (!form.state.Text.Contains("LISTENER_RETRY") || !form.state.Text.Contains("자동으로"))
+                            throw new InvalidOperationException("A recovering listener was not visible.");
                         form.ApplyActivity(currentServer, "CLIENT_CONNECTED");
                         if (!form.state.Text.Contains("인증 확인 중")) throw new InvalidOperationException("Slave authentication activity was not visible.");
                         form.ApplyActivity(currentServer, "STATUS_CAPTURING");

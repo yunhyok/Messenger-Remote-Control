@@ -84,7 +84,9 @@ namespace RemoteMonitorMaster
                 try { using (Process.Start("explorer.exe", "\"" + log.FolderPath + "\"")) { } }
                 catch { MessageBox.Show(this, "로그 폴더를 직접 여세요:\r\n" + log.FolderPath, AppInfo.Title); }
             };
-            FormClosing += delegate { closing = true; pending?.Cancel(); };
+            // An open operating window can refuse the close; the hub then keeps working.
+            FormClosing += delegate(object sender, FormClosingEventArgs args)
+            { if (!args.Cancel) { closing = true; pending?.Cancel(); } };
             ParseEndpoint();
         }
 
@@ -361,6 +363,10 @@ namespace RemoteMonitorMaster
                         Call("ApplyOperatingProgress", 0, "NOTICE_WATCHDOG", "M234567", generation);
                         if (!commandStatus.Text.Contains("watchdog 알림을 보내는 중"))
                             throw new InvalidOperationException("Watchdog notice phase was not visible.");
+                        Call("ApplyOperatingProgress", 0, "READY_DEFERRED:TARGET_PC_NOT_IDLE", "M234567", generation);
+                        if (commandCode.Text != "WAIT" || !commandStatus.Text.Contains("사유: TARGET_PC_NOT_IDLE") ||
+                            !commandStatus.Text.Contains("자동으로 다시 시도"))
+                            throw new InvalidOperationException("Deferred Ready phase was not visible.");
                         Call("ApplyOperatingProgress", 0, "ROUND_COMPLETE", "M234567", generation);
                         if (!commandStatus.Text.Contains("다음 고정 명령어")) throw new InvalidOperationException("Plain command completion implied a separate test.");
                         Call("Stop", "TEST_COMMAND_STOP");
